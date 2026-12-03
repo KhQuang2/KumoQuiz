@@ -79,6 +79,35 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Đã xảy ra lỗi không xác định.'
 }
 
+async function fetchSharedZip(importUrl: string): Promise<Blob> {
+  const sources = [
+    { label: 'liên kết gốc', url: importUrl },
+    {
+      label: 'CORS proxy corsproxy.io',
+      url: `https://corsproxy.io/?${encodeURIComponent(importUrl)}`,
+    },
+    {
+      label: 'CORS proxy AllOrigins',
+      url: `https://api.allorigins.win/raw?url=${encodeURIComponent(importUrl)}`,
+    },
+  ]
+  const failures: string[] = []
+
+  for (const source of sources) {
+    try {
+      const response = await fetch(source.url)
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} ${response.statusText}`.trim())
+      }
+      return await response.blob()
+    } catch (cause) {
+      failures.push(`${source.label}: ${getErrorMessage(cause)}`)
+    }
+  }
+
+  throw new Error(`Không thể tải file ZIP. ${failures.join(' · ')}`)
+}
+
 function formatUpdatedAt(timestamp: number): string {
   return new Intl.DateTimeFormat('vi-VN', {
     dateStyle: 'medium',
@@ -279,10 +308,15 @@ function App() {
   const [quizzes, setQuizzes] = useState<Quiz[]>([])
   const [details, setDetails] = useState<QuizDetails>()
   const [loading, setLoading] = useState(true)
-  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [busyAction, setBusyAction] = useState<string | null>(() =>
+    new URLSearchParams(window.location.search).has('import') ? 'import' : null,
+  )
   const [persistStatus, setPersistStatus] = useState<PersistStatus>('checking')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [sharedImportLoading, setSharedImportLoading] = useState(() =>
+    new URLSearchParams(window.location.search).has('import'),
+  )
   const [screen, setScreen] = useState<Screen>('home')
   const [reviewQuizId, setReviewQuizId] = useState<string | null>(null)
   const [configQuiz, setConfigQuiz] = useState<Quiz | null>(null)
@@ -363,6 +397,36 @@ function App() {
     return () => {
       active = false
     }
+  }, [])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    if (!params.has('import')) return
+
+    const importUrl = params.get('import') ?? ''
+    window.history.replaceState({}, '', window.location.pathname)
+
+    void (async () => {
+      try {
+        if (!importUrl) {
+          throw new Error('Liên kết chia sẻ không có URL để tải.')
+        }
+
+        const blob = await fetchSharedZip(importUrl)
+        const file = new File([blob], 'shared-quiz.zip', {
+          type: 'application/zip',
+        })
+        await importQuizFromZip(file)
+        await refreshQuizzes()
+        setNotice('Đã nhập thành công bộ đề!')
+      } catch (cause) {
+        setNotice(null)
+        setError(`Không thể nhập bộ đề từ liên kết chia sẻ: ${getErrorMessage(cause)}`)
+      } finally {
+        setSharedImportLoading(false)
+        setBusyAction(null)
+      }
+    })()
   }, [])
 
   const isBusy = busyAction !== null
@@ -756,6 +820,15 @@ function App() {
   return (
     <main className="min-h-screen bg-app-bg px-4 py-8 text-ink transition-colors duration-300 sm:px-6 sm:py-12">
       <div className="mx-auto max-w-5xl">
+        {sharedImportLoading && (
+          <div
+            className="mb-6 flex items-center gap-3 rounded-2xl border border-accent/40 bg-accent/10 px-4 py-4 font-semibold text-ink shadow-sm"
+            role="status"
+          >
+            <LoaderCircle className="shrink-0 animate-spin text-accent" size={20} />
+            Đang tải bộ đề từ liên kết chia sẻ...
+          </div>
+        )}
         <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="flex size-11 items-center justify-center rounded-2xl bg-accent/10 text-accent">
