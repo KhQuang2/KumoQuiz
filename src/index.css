@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --color-app-bg: var(--app-bg);
+  --color-surface: var(--surface);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --font-sans: "Be Vietnam Pro", sans-serif;
+}
+
+:root {
+  color-scheme: light;
+  --app-bg: #F7F6F2;
+  --surface: #FFFFFF;
+  --line: #E5E4DF;
+  --ink: #27272A;
+  --muted: #71717A;
+  --accent: #0F766E;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    color-scheme: dark;
+    --app-bg: #18181B;
+    --surface: #222226;
+    --line: #2E2E32;
+    --ink: #E4E4E7;
+    --muted: #A1A1AA;
+    --accent: #14B8A6;
+  }
+}
+
+:root.dark {
+  color-scheme: dark;
+  --app-bg: #18181B;
+  --surface: #222226;
+  --line: #2E2E32;
+  --ink: #E4E4E7;
+  --muted: #A1A1AA;
+  --accent: #14B8A6;
+}
+
+:root.light {
+  color-scheme: light;
+  --app-bg: #F7F6F2;
+  --surface: #FFFFFF;
+  --line: #E5E4DF;
+  --ink: #27272A;
+  --muted: #71717A;
+  --accent: #0F766E;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  min-width: 320px;
+  min-height: 100vh;
+  margin: 0;
+  font-family: "Be Vietnam Pro", sans-serif;
+}
+
+button {
+  font: inherit;
+}
