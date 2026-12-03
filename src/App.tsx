@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookOpen,
   Check,
@@ -35,6 +35,9 @@ import {
   type QuizSessionConfig,
 } from './utils/quizSession'
 
+const PUBLIC_QUIZ_FILES = ['phap-luat.zip']
+const PUBLIC_QUIZ_STORAGE_KEY = 'kumo_imported_public_files'
+
 const FileDropzone = lazy(async () => {
   const module = await import('./components/FileDropzone')
   return { default: module.FileDropzone }
@@ -65,6 +68,12 @@ interface CompletedSession {
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
+}
+
+interface StartupImportResult {
+  quizzes: Quiz[]
+  importedCount: number
+  failures: string[]
 }
 
 function getInitialTheme(): Theme {
@@ -106,6 +115,144 @@ async function fetchSharedZip(importUrl: string): Promise<Blob> {
   }
 
   throw new Error(`Không thể tải file ZIP. ${failures.join(' · ')}`)
+}
+
+async function fetchPublicQuiz(fileName: string): Promise<Blob> {
+  const response = await fetch(
+    `${import.meta.env.BASE_URL}quizzes/${fileName}`,
+  )
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} ${response.statusText}`.trim())
+  }
+  return response.blob()
+}
+
+function getImportedPublicFiles(): string[] {
+  const storedFiles = window.localStorage.getItem(PUBLIC_QUIZ_STORAGE_KEY)
+  if (!storedFiles) return []
+
+  let parsedFiles: unknown
+  try {
+    parsedFiles = JSON.parse(storedFiles)
+  } catch (cause) {
+    throw new Error(
+      `Không thể đọc danh sách bộ đề công khai đã nhập: ${getErrorMessage(cause)}`,
+      { cause },
+    )
+  }
+  if (
+    !Array.isArray(parsedFiles) ||
+    !parsedFiles.every((fileName) => typeof fileName === 'string')
+  ) {
+    throw new Error('Danh sách bộ đề công khai đã nhập không hợp lệ.')
+  }
+  return parsedFiles
+}
+
+function hasPendingStartupImport(): boolean {
+  if (new URLSearchParams(window.location.search).has('import')) return true
+  try {
+    const importedFiles = getImportedPublicFiles()
+    return PUBLIC_QUIZ_FILES.some((fileName) => !importedFiles.includes(fileName))
+  } catch {
+    return true
+  }
+}
+
+async function loadStartupQuizzes(
+  hasSharedImport: boolean,
+  importParam: string,
+): Promise<StartupImportResult> {
+  const failures: string[] = []
+  const importedThisRun = new Set<string>()
+  let importedPublicFiles = new Set<string>()
+  let canTrackPublicImports = true
+  let importedCount = 0
+
+  try {
+    importedPublicFiles = new Set(getImportedPublicFiles())
+  } catch (cause) {
+    canTrackPublicImports = false
+    failures.push(getErrorMessage(cause))
+  }
+
+  function markPublicFileImported(fileName: string): void {
+    if (!PUBLIC_QUIZ_FILES.includes(fileName)) return
+    importedThisRun.add(fileName)
+    if (!canTrackPublicImports) return
+
+    importedPublicFiles.add(fileName)
+    try {
+      window.localStorage.setItem(
+        PUBLIC_QUIZ_STORAGE_KEY,
+        JSON.stringify(Array.from(importedPublicFiles)),
+      )
+    } catch (cause) {
+      canTrackPublicImports = false
+      failures.push(
+        `Không thể lưu trạng thái bộ đề công khai "${fileName}": ${getErrorMessage(cause)}`,
+      )
+    }
+  }
+
+  if (hasSharedImport) {
+    try {
+      if (!importParam) {
+        throw new Error('Liên kết chia sẻ không có URL để tải.')
+      }
+      const isHttpUrl = importParam.toLowerCase().startsWith('http')
+      const blob = isHttpUrl
+        ? await fetchSharedZip(importParam)
+        : await fetchPublicQuiz(importParam)
+      const fileName = isHttpUrl ? 'shared-quiz.zip' : importParam
+      await importQuizFromZip(
+        new File([blob], fileName, { type: 'application/zip' }),
+      )
+      importedCount += 1
+      const importedName = isHttpUrl
+        ? new URL(importParam).pathname.split('/').pop() ?? ''
+        : importParam
+      markPublicFileImported(importedName)
+    } catch (cause) {
+      failures.push(
+        `Không thể nhập bộ đề từ liên kết chia sẻ: ${getErrorMessage(cause)}`,
+      )
+    }
+  }
+
+  if (canTrackPublicImports) {
+    for (const fileName of PUBLIC_QUIZ_FILES) {
+      if (
+        importedPublicFiles.has(fileName) ||
+        importedThisRun.has(fileName)
+      ) {
+        continue
+      }
+
+      try {
+        const blob = await fetchPublicQuiz(fileName)
+        await importQuizFromZip(
+          new File([blob], fileName, { type: 'application/zip' }),
+        )
+        importedCount += 1
+        markPublicFileImported(fileName)
+        if (!canTrackPublicImports) break
+      } catch (cause) {
+        failures.push(
+          `Không thể tự động tải bộ đề "${fileName}": ${getErrorMessage(cause)}`,
+        )
+      }
+    }
+  }
+
+  let quizzes: Quiz[] = []
+  try {
+    quizzes = await getAllQuizzes()
+  } catch (cause) {
+    failures.push(`Không thể tải danh sách bộ đề: ${getErrorMessage(cause)}`)
+  }
+
+  return { quizzes, importedCount, failures }
 }
 
 function formatUpdatedAt(timestamp: number): string {
@@ -309,14 +456,16 @@ function App() {
   const [details, setDetails] = useState<QuizDetails>()
   const [loading, setLoading] = useState(true)
   const [busyAction, setBusyAction] = useState<string | null>(() =>
-    new URLSearchParams(window.location.search).has('import') ? 'import' : null,
+    hasPendingStartupImport() ? 'import' : null,
   )
   const [persistStatus, setPersistStatus] = useState<PersistStatus>('checking')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [sharedImportLoading, setSharedImportLoading] = useState(() =>
+  const [isSharedImport] = useState(() =>
     new URLSearchParams(window.location.search).has('import'),
   )
+  const [startupImportLoading, setStartupImportLoading] =
+    useState(hasPendingStartupImport)
   const [screen, setScreen] = useState<Screen>('home')
   const [reviewQuizId, setReviewQuizId] = useState<string | null>(null)
   const [configQuiz, setConfigQuiz] = useState<Quiz | null>(null)
@@ -333,6 +482,7 @@ function App() {
     useState<CompletedSession | null>(null)
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null)
+  const startupImportTask = useRef<Promise<StartupImportResult> | null>(null)
 
   useEffect(() => {
     const handleBeforeInstallPrompt = (event: Event) => {
@@ -383,50 +533,44 @@ function App() {
         setError(`Không thể yêu cầu lưu trữ lâu dài: ${getErrorMessage(cause)}`)
       })
 
-    void getAllQuizzes()
-      .then((savedQuizzes) => {
-        if (active) setQuizzes(savedQuizzes)
+    const params = new URLSearchParams(window.location.search)
+    const hasSharedImport = params.has('import')
+    const importUrl = params.get('import') ?? ''
+    if (hasSharedImport) {
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+
+    if (!startupImportTask.current) {
+      startupImportTask.current = loadStartupQuizzes(
+        hasSharedImport,
+        importUrl,
+      )
+    }
+    void startupImportTask.current
+      .then((result) => {
+        if (!active) return
+        setQuizzes(result.quizzes)
+        if (result.importedCount > 0) {
+          setNotice('Đã nhập thành công bộ đề!')
+        }
+        if (result.failures.length > 0) setError(result.failures.join(' '))
       })
       .catch((cause: unknown) => {
-        if (active) setError(`Không thể tải danh sách bộ đề: ${getErrorMessage(cause)}`)
+        if (active) {
+          setError(`Không thể khởi chạy nhập bộ đề: ${getErrorMessage(cause)}`)
+        }
       })
       .finally(() => {
-        if (active) setLoading(false)
+        if (active) {
+          setStartupImportLoading(false)
+          setBusyAction(null)
+          setLoading(false)
+        }
       })
 
     return () => {
       active = false
     }
-  }, [])
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    if (!params.has('import')) return
-
-    const importUrl = params.get('import') ?? ''
-    window.history.replaceState({}, '', window.location.pathname)
-
-    void (async () => {
-      try {
-        if (!importUrl) {
-          throw new Error('Liên kết chia sẻ không có URL để tải.')
-        }
-
-        const blob = await fetchSharedZip(importUrl)
-        const file = new File([blob], 'shared-quiz.zip', {
-          type: 'application/zip',
-        })
-        await importQuizFromZip(file)
-        await refreshQuizzes()
-        setNotice('Đã nhập thành công bộ đề!')
-      } catch (cause) {
-        setNotice(null)
-        setError(`Không thể nhập bộ đề từ liên kết chia sẻ: ${getErrorMessage(cause)}`)
-      } finally {
-        setSharedImportLoading(false)
-        setBusyAction(null)
-      }
-    })()
   }, [])
 
   const isBusy = busyAction !== null
@@ -820,13 +964,15 @@ function App() {
   return (
     <main className="min-h-screen bg-app-bg px-4 py-8 text-ink transition-colors duration-300 sm:px-6 sm:py-12">
       <div className="mx-auto max-w-5xl">
-        {sharedImportLoading && (
+        {startupImportLoading && (
           <div
             className="mb-6 flex items-center gap-3 rounded-2xl border border-accent/40 bg-accent/10 px-4 py-4 font-semibold text-ink shadow-sm"
             role="status"
           >
             <LoaderCircle className="shrink-0 animate-spin text-accent" size={20} />
-            Đang tải bộ đề từ liên kết chia sẻ...
+            {isSharedImport
+              ? 'Đang tải bộ đề từ liên kết chia sẻ...'
+              : 'Đang tải bộ đề công khai...'}
           </div>
         )}
         <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
