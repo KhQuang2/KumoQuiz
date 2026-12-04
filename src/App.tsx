@@ -17,6 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import JSZip from 'jszip'
 import { MOCK_QUIZ } from './data/mockQuiz'
 import { QuizPlayerPage } from './pages/QuizPlayerPage'
 import { QuizResultPage } from './pages/QuizResultPage'
@@ -74,6 +75,8 @@ interface StartupImportResult {
   quizzes: Quiz[]
   importedCount: number
   failures: string[]
+  importedQuizId: string | null
+  sharedImportNotice: string | null
 }
 
 function getInitialTheme(): Theme {
@@ -122,9 +125,55 @@ async function fetchPublicQuiz(fileName: string): Promise<Blob> {
     `${import.meta.env.BASE_URL}quizzes/${fileName}`,
   )
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status} ${response.statusText}`.trim())
+    throw new Error('Không tìm thấy bộ đề này trên hệ thống.')
   }
   return response.blob()
+}
+
+function normalizeSharedFileName(importParam: string): string {
+  const fileName = importParam.split(/[\\/]/).pop()?.trim() ?? ''
+  if (!fileName || fileName === '.' || fileName === '..') {
+    throw new Error('Tên file bộ đề được chia sẻ không hợp lệ.')
+  }
+  const normalizedFileName = /\.zip$/i.test(fileName)
+    ? fileName
+    : `${fileName}.zip`
+  if (!/^[\p{L}\p{N}_.-]+$/u.test(normalizedFileName)) {
+    throw new Error('Tên file bộ đề được chia sẻ không hợp lệ.')
+  }
+  return normalizedFileName
+}
+
+async function getQuizIdentityFromZip(
+  file: File,
+): Promise<{ id: string; title: string } | undefined> {
+  let zip: JSZip
+  try {
+    zip = await JSZip.loadAsync(file, { checkCRC32: true })
+  } catch {
+    return undefined
+  }
+
+  const quizFile = zip.file('quiz.json')
+  if (!quizFile || quizFile.dir) return undefined
+
+  let parsedQuiz: unknown
+  try {
+    parsedQuiz = JSON.parse(await quizFile.async('string'))
+  } catch {
+    return undefined
+  }
+  if (
+    typeof parsedQuiz !== 'object' ||
+    parsedQuiz === null ||
+    !('id' in parsedQuiz) ||
+    typeof parsedQuiz.id !== 'string' ||
+    !('title' in parsedQuiz) ||
+    typeof parsedQuiz.title !== 'string'
+  ) {
+    return undefined
+  }
+  return { id: parsedQuiz.id, title: parsedQuiz.title }
 }
 
 function getImportedPublicFiles(): string[] {
@@ -168,6 +217,8 @@ async function loadStartupQuizzes(
   let importedPublicFiles = new Set<string>()
   let canTrackPublicImports = true
   let importedCount = 0
+  let importedQuizId: string | null = null
+  let sharedImportNotice: string | null = null
 
   try {
     importedPublicFiles = new Set(getImportedPublicFiles())
@@ -198,20 +249,44 @@ async function loadStartupQuizzes(
   if (hasSharedImport) {
     try {
       if (!importParam) {
-        throw new Error('Liên kết chia sẻ không có URL để tải.')
+        throw new Error('Liên kết chia sẻ không có tên file để tải.')
       }
       const isHttpUrl = importParam.toLowerCase().startsWith('http')
+      const fileName = isHttpUrl
+        ? 'shared-quiz.zip'
+        : normalizeSharedFileName(importParam)
       const blob = isHttpUrl
         ? await fetchSharedZip(importParam)
-        : await fetchPublicQuiz(importParam)
-      const fileName = isHttpUrl ? 'shared-quiz.zip' : importParam
-      await importQuizFromZip(
-        new File([blob], fileName, { type: 'application/zip' }),
+        : await fetchPublicQuiz(fileName)
+      const file = new File([blob], fileName, { type: 'application/zip' })
+      const identity = await getQuizIdentityFromZip(file)
+      const existingQuizzes = identity ? await getAllQuizzes() : []
+      const existingById = existingQuizzes.find(
+        (quiz) => quiz.id === identity?.id,
       )
-      importedCount += 1
+      const normalizedTitle = identity?.title.trim().replace(/\s+/g, ' ').toLowerCase()
+      const existingByTitle =
+        existingById ||
+        existingQuizzes.find(
+          (quiz) =>
+            quiz.title.trim().replace(/\s+/g, ' ').toLowerCase() ===
+            normalizedTitle,
+        )
+
+      if (existingByTitle && !existingById) {
+        importedQuizId = existingByTitle.id
+        sharedImportNotice =
+          'Bộ đề cùng tên đã có sẵn; đang mở bộ đề đó.'
+      } else {
+        const importedQuiz = await importQuizFromZip(file, Boolean(existingById))
+        importedQuizId = importedQuiz.id
+        importedCount += 1
+        sharedImportNotice = 'Đã nhận bộ đề thành công!'
+      }
+
       const importedName = isHttpUrl
         ? new URL(importParam).pathname.split('/').pop() ?? ''
-        : importParam
+        : fileName
       markPublicFileImported(importedName)
     } catch (cause) {
       failures.push(
@@ -252,7 +327,13 @@ async function loadStartupQuizzes(
     failures.push(`Không thể tải danh sách bộ đề: ${getErrorMessage(cause)}`)
   }
 
-  return { quizzes, importedCount, failures }
+  return {
+    quizzes,
+    importedCount,
+    failures,
+    importedQuizId,
+    sharedImportNotice,
+  }
 }
 
 function formatUpdatedAt(timestamp: number): string {
@@ -461,6 +542,7 @@ function App() {
   const [persistStatus, setPersistStatus] = useState<PersistStatus>('checking')
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [startupNotice, setStartupNotice] = useState<string | null>(null)
   const [isSharedImport] = useState(() =>
     new URLSearchParams(window.location.search).has('import'),
   )
@@ -521,6 +603,12 @@ function App() {
   }, [followsSystem, theme])
 
   useEffect(() => {
+    if (!startupNotice) return
+    const timeoutId = window.setTimeout(() => setStartupNotice(null), 3000)
+    return () => window.clearTimeout(timeoutId)
+  }, [startupNotice])
+
+  useEffect(() => {
     let active = true
 
     void requestPersistentStorage()
@@ -533,9 +621,8 @@ function App() {
         setError(`Không thể yêu cầu lưu trữ lâu dài: ${getErrorMessage(cause)}`)
       })
 
-    const params = new URLSearchParams(window.location.search)
-    const hasSharedImport = params.has('import')
-    const importUrl = params.get('import') ?? ''
+    const importParam = new URLSearchParams(window.location.search).get('import')
+    const hasSharedImport = importParam !== null
     if (hasSharedImport) {
       window.history.replaceState({}, '', window.location.pathname)
     }
@@ -543,13 +630,19 @@ function App() {
     if (!startupImportTask.current) {
       startupImportTask.current = loadStartupQuizzes(
         hasSharedImport,
-        importUrl,
+        importParam ?? '',
       )
     }
     void startupImportTask.current
       .then((result) => {
         if (!active) return
         setQuizzes(result.quizzes)
+        if (result.importedQuizId) {
+          setDetails(undefined)
+          setReviewQuizId(result.importedQuizId)
+          setScreen('review')
+          setStartupNotice(result.sharedImportNotice)
+        }
         if (result.importedCount > 0) {
           setNotice('Đã nhập thành công bộ đề!')
         }
@@ -889,6 +982,14 @@ function App() {
             </p>
           }
         >
+          {startupNotice && (
+            <p
+              className="mx-auto mt-4 max-w-5xl rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-ink"
+              role="status"
+            >
+              {startupNotice}
+            </p>
+          )}
           <QuizReviewPage
             key={reviewQuizId}
             quizId={reviewQuizId}
@@ -971,7 +1072,7 @@ function App() {
           >
             <LoaderCircle className="shrink-0 animate-spin text-accent" size={20} />
             {isSharedImport
-              ? 'Đang tải bộ đề từ liên kết chia sẻ...'
+              ? 'Đang tải bộ đề được chia sẻ...'
               : 'Đang tải bộ đề công khai...'}
           </div>
         )}
