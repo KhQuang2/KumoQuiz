@@ -634,13 +634,23 @@ function App() {
       )
     }
     void startupImportTask.current
-      .then((result) => {
+      .then(async (result) => {
         if (!active) return
         setQuizzes(result.quizzes)
         if (result.importedQuizId) {
           setDetails(undefined)
-          setReviewQuizId(result.importedQuizId)
-          setScreen('review')
+          setReviewQuizId(null)
+          const activeQuiz = await getQuizById(result.importedQuizId)
+          if (!activeQuiz) {
+            throw new Error('Bộ đề vừa nhập không còn tồn tại trong IndexedDB.')
+          }
+          if (!active) return
+          beginPreparedSession(activeQuiz.quiz, activeQuiz.media, {
+            mode: 'exam',
+            shuffleQuestions: false,
+            shuffleOptions: false,
+            timeLimitMinutes: 45,
+          })
           setStartupNotice(result.sharedImportNotice)
         }
         if (result.importedCount > 0) {
@@ -1013,6 +1023,14 @@ function App() {
             role="alert"
           >
             {error}
+          </p>
+        )}
+        {startupNotice && (
+          <p
+            className="mx-auto mt-3 max-w-3xl rounded-2xl border border-accent/30 bg-accent/10 px-4 py-3 text-sm text-ink"
+            role="status"
+          >
+            {startupNotice}
           </p>
         )}
         <QuizPlayerPage
